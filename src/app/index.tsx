@@ -1,18 +1,39 @@
 import { BarcodeScanningResult, CameraView, useCameraPermissions } from 'expo-camera';
 import { useState } from 'react';
-import { SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { supabase } from '../../lib/supabase'; // Ajuste o caminho se necessário
+
+type StatusItem = 'certo' | 'errado' | null;
+
+interface ChecklistState {
+  pecaCorreta: StatusItem;
+  item1: StatusItem; // Colarinho e Barbatana
+  item2: StatusItem; // Vista e Caseados
+  item3: StatusItem; // Punhos e Carcelas
+  item4: StatusItem; // Etiqueta Física
+}
+
+// Mapeamento com o nome legível de cada item para salvar no banco
+const NOMES_ITENS: Record<keyof Omit<ChecklistState, 'pecaCorreta'>, string> = {
+  item1: 'Colarinho e Barbatana',
+  item2: 'Vista e Caseados',
+  item3: 'Punhos e Carcelas',
+  item4: 'Etiqueta Física de Tamanho',
+};
 
 export default function HomeScreen() {
   const [permission, requestPermission] = useCameraPermissions();
   const [scannedData, setScannedData] = useState<string | null>(null);
-  const [telaAtual, setTelaAtual] = useState<'scanner' | 'checklist' | 'sucesso'>('scanner');
-  
-  // Estado do Checklist Poka-Yoke
-  const [checks, setChecks] = useState({
-    item1: false,
-    item2: false,
-    item3: false,
-    item4: false,
+  const [telaAtual, setTelaAtual] = useState<'scanner' | 'checklist' | 'sucesso' | 'recusado'>('scanner');
+  const [enviando, setEnviando] = useState(false);
+
+  const [checks, setChecks] = useState<ChecklistState>({
+    pecaCorreta: null,
+    item1: null,
+    item2: null,
+    item3: null,
+    item4: null,
   });
 
   if (!permission) {
@@ -30,29 +51,95 @@ export default function HomeScreen() {
     );
   }
 
-  // Função disparada ao ler qualquer código de barras ou QR Code
   const aoBipar = ({ data }: BarcodeScanningResult) => {
     setScannedData(data);
     setTelaAtual('checklist');
   };
 
-  const toggleCheck = (chave: keyof typeof checks) => {
-    setChecks(prev => ({ ...prev, [chave]: !prev[chave] }));
+  const setItemStatus = (chave: keyof ChecklistState, status: StatusItem) => {
+    if (chave === 'pecaCorreta' && status === 'errado') {
+      setChecks({
+        pecaCorreta: 'errado',
+        item1: null,
+        item2: null,
+        item3: null,
+        item4: null,
+      });
+    } else {
+      setChecks(prev => ({ ...prev, [chave]: status }));
+    }
   };
 
-  const todosChecados = Object.values(checks).every(Boolean);
+  const pecaEhIncorreta = checks.pecaCorreta === 'errado';
+  const pecaEhCorreta = checks.pecaCorreta === 'certo';
 
-  const concluirInspecao = () => {
-    setTelaAtual('sucesso');
+  const itensSecundariosAvaliados = ['item1', 'item2', 'item3', 'item4'].every(
+    key => checks[key as keyof ChecklistState] !== null
+  );
+
+  const temAlgumErro = pecaEhIncorreta || Object.values(checks).some(val => val === 'errado');
+  const prontoParaProcessar = pecaEhIncorreta || (pecaEhCorreta && itensSecundariosAvaliados);
+
+  // MONTA O ARRAY DINÂMICO DE MOTIVOS DE REPROVAÇÃO E ENVIA AO SUPABASE
+  const processarDecisao = async () => {
+    setEnviando(true);
+
+    const motivosReprovacao: string[] = [];
+
+    if (pecaEhIncorreta) {
+      motivosReprovacao.push('Modelo Incompatível com a Ficha Bipada');
+    } else {
+      // Identifica dinamicamente quais itens visuais foram marcados com 'errado'
+      (Object.keys(NOMES_ITENS) as Array<keyof typeof NOMES_ITENS>).forEach(chave => {
+        if (checks[chave] === 'errado') {
+          motivosReprovacao.push(NOMES_ITENS[chave]);
+        }
+      });
+    }
+
+    const statusFinal = temAlgumErro ? 'REPROVADO' : 'APROVADO';
+
+    try {
+      const { error } = await supabase
+        .from('inspecoes')
+        .insert([
+          {
+            tag_codigo: scannedData || 'SEM_TAG',
+            status: statusFinal,
+            motivos_reprovacao: motivosReprovacao, // Salva o array JSON ex: ["Colarinho e Barbatana"]
+          },
+        ]);
+
+      if (error) {
+        console.error('Erro no Supabase:', error.message);
+      } else {
+        console.log('Enviado com sucesso! Motivos:', motivosReprovacao);
+      }
+    } catch (err) {
+      console.error('Erro de conexão:', err);
+    } finally {
+      setEnviando(false);
+      if (temAlgumErro) {
+        setTelaAtual('recusado');
+      } else {
+        setTelaAtual('sucesso');
+      }
+    }
   };
 
   const reiniciar = () => {
     setScannedData(null);
-    setChecks({ item1: false, item2: false, item3: false, item4: false });
+    setChecks({
+      pecaCorreta: null,
+      item1: null,
+      item2: null,
+      item3: null,
+      item4: null,
+    });
     setTelaAtual('scanner');
   };
 
-  // 1. TELA DO SCANNER DE CÂMERA
+  // 1. TELA DO SCANNER
   if (telaAtual === 'scanner') {
     return (
       <View style={{ flex: 1 }}>
@@ -67,71 +154,175 @@ export default function HomeScreen() {
     );
   }
 
-  // 2. TELA DO CHECKLIST (LAYOUT ERGONÔMICO COM BOTÕES GRANDES)
+  // 2. TELA DO CHECKLIST
   if (telaAtual === 'checklist') {
     return (
       <SafeAreaView style={styles.container}>
         <ScrollView contentContainerStyle={styles.scrollContent}>
           <Text style={styles.titulo}>Inspeção Poka-Yoke</Text>
-          <Text style={styles.tagLida}>Tag Bipada: {scannedData}</Text>
+          <Text style={styles.tagLida}>Tag Bipada: {scannedData || 'Sem código'}</Text>
 
-          <View style={styles.boxChecklist}>
-            <Text style={styles.subtitulo}>Verificação de Qualidade (Camisa)</Text>
-
-            <TouchableOpacity 
-              style={[styles.itemCheck, checks.item1 && styles.itemCheckAtivo]} 
-              onPress={() => toggleCheck('item1')}
-            >
-              <Text style={styles.checkIcon}>{checks.item1 ? '☑' : '☐'}</Text>
-              <Text style={styles.checkLabel}>1. Colarinho e Barbatana alinhados</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity 
-              style={[styles.itemCheck, checks.item2 && styles.itemCheckAtivo]} 
-              onPress={() => toggleCheck('item2')}
-            >
-              <Text style={styles.checkIcon}>{checks.item2 ? '☑' : '☐'}</Text>
-              <Text style={styles.checkLabel}>2. Vista e Caseados sem fiapos</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity 
-              style={[styles.itemCheck, checks.item3 && styles.itemCheckAtivo]} 
-              onPress={() => toggleCheck('item3')}
-            >
-              <Text style={styles.checkIcon}>{checks.item3 ? '☑' : '☐'}</Text>
-              <Text style={styles.checkLabel}>3. Punhos e Carcelas simétricos</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity 
-              style={[styles.itemCheck, checks.item4 && styles.itemCheckAtivo]} 
-              onPress={() => toggleCheck('item4')}
-            >
-              <Text style={styles.checkIcon}>{checks.item4 ? '☑' : '☐'}</Text>
-              <Text style={styles.checkLabel}>4. Trava Anti-Erro: Etiqueta ok</Text>
-            </TouchableOpacity>
+          <View style={styles.boxImagemReferencia}>
+            <Text style={styles.textoPlaceholderFoto}>📷 Foto de Referência da Ficha Técnica</Text>
+            <Text style={styles.subtextoPlaceholder}>(Modelo: Camisa Masculina)</Text>
           </View>
 
-          <TouchableOpacity 
-            style={[styles.botaoPrincipal, !todosChecados && styles.botaoDesabilitado]} 
-            disabled={!todosChecados}
-            onPress={concluirInspecao}
+          {/* TRAVA 1: MODELO */}
+          <View style={[styles.boxChecklist, { borderColor: '#3182ce', borderWidth: 1.5 }]}>
+            <Text style={styles.subtituloDestaque}>1. Trava Poka-Yoke (Modelo)</Text>
+            <Text style={styles.itemPergunta}>A peça física corresponde à ficha bipada?</Text>
+            <View style={styles.botoesRow}>
+              <TouchableOpacity
+                style={[styles.btnEscolha, styles.btnCerto, checks.pecaCorreta === 'certo' && styles.btnCertoAtivo]}
+                onPress={() => setItemStatus('pecaCorreta', 'certo')}
+              >
+                <Text style={styles.textoBtnEscolha}>✓ Peça Correta</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.btnEscolha, styles.btnErrado, checks.pecaCorreta === 'errado' && styles.btnErradoAtivo]}
+                onPress={() => setItemStatus('pecaCorreta', 'errado')}
+              >
+                <Text style={styles.textoBtnEscolha}>✗ Peça Incorreta</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {/* TRAVA 2: INSPEÇÃO VISUAL */}
+          <View 
+            style={[styles.boxChecklist, pecaEhIncorreta && styles.boxDesabilitado]}
+            pointerEvents={pecaEhIncorreta ? 'none' : 'auto'}
           >
-            <Text style={styles.textoBotao}>Aprovar Peça</Text>
-          </TouchableOpacity>
+            <Text style={styles.subtitulo}>
+              2. Inspeção Visual de Qualidade {pecaEhIncorreta ? '(Bloqueado)' : ''}
+            </Text>
+
+            {pecaEhIncorreta && (
+              <Text style={styles.avisoBloqueio}>
+                ⚠️ Peça incorreta informada. Inspeção visual ignorada para evitar desperdício de tempo.
+              </Text>
+            )}
+
+            <View style={styles.itemRow}>
+              <Text style={styles.itemLabel}>Colarinho e Barbatana</Text>
+              <View style={styles.botoesRowSmall}>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item1 === 'certo' && styles.btnCertoAtivo]}
+                  onPress={() => setItemStatus('item1', 'certo')}
+                >
+                  <Text style={styles.textoBtnSmall}>✓</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item1 === 'errado' && styles.btnErradoAtivo]}
+                  onPress={() => setItemStatus('item1', 'errado')}
+                >
+                  <Text style={styles.textoBtnSmall}>✗</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={styles.itemRow}>
+              <Text style={styles.itemLabel}>Vista e Caseados</Text>
+              <View style={styles.botoesRowSmall}>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item2 === 'certo' && styles.btnCertoAtivo]}
+                  onPress={() => setItemStatus('item2', 'certo')}
+                >
+                  <Text style={styles.textoBtnSmall}>✓</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item2 === 'errado' && styles.btnErradoAtivo]}
+                  onPress={() => setItemStatus('item2', 'errado')}
+                >
+                  <Text style={styles.textoBtnSmall}>✗</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={styles.itemRow}>
+              <Text style={styles.itemLabel}>Punhos e Carcelas</Text>
+              <View style={styles.botoesRowSmall}>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item3 === 'certo' && styles.btnCertoAtivo]}
+                  onPress={() => setItemStatus('item3', 'certo')}
+                >
+                  <Text style={styles.textoBtnSmall}>✓</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item3 === 'errado' && styles.btnErradoAtivo]}
+                  onPress={() => setItemStatus('item3', 'errado')}
+                >
+                  <Text style={styles.textoBtnSmall}>✗</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={styles.itemRow}>
+              <Text style={styles.itemLabel}>Etiqueta Física de Tamanho</Text>
+              <View style={styles.botoesRowSmall}>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item4 === 'certo' && styles.btnCertoAtivo]}
+                  onPress={() => setItemStatus('item4', 'certo')}
+                >
+                  <Text style={styles.textoBtnSmall}>✓</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btnOpcaoSmall, checks.item4 === 'errado' && styles.btnErradoAtivo]}
+                  onPress={() => setItemStatus('item4', 'errado')}
+                >
+                  <Text style={styles.textoBtnSmall}>✗</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+
+          {/* BOTÃO DE AÇÃO */}
+          {enviando ? (
+            <ActivityIndicator size="large" color="#3182ce" style={{ marginVertical: 20 }} />
+          ) : !prontoParaProcessar ? (
+            <View style={[styles.botaoPrincipal, styles.botaoDesabilitado]}>
+              <Text style={styles.textoBotao}>
+                {checks.pecaCorreta === null ? 'Informe se a peça é correta' : 'Avalie os itens visuais'}
+              </Text>
+            </View>
+          ) : temAlgumErro ? (
+            <TouchableOpacity style={[styles.botaoPrincipal, styles.botaoRecusar]} onPress={processarDecisao}>
+              <Text style={styles.textoBotao}>⚠ Recusar Peça (Barrar no Poka-Yoke)</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity style={[styles.botaoPrincipal, styles.botaoAprovar]} onPress={processarDecisao}>
+              <Text style={styles.textoBotao}>✓ Aprovar Peça</Text>
+            </TouchableOpacity>
+          )}
         </ScrollView>
       </SafeAreaView>
     );
   }
 
-  // 3. TELA DE FEEDBACK DE SUCESSO (VERDE)
+  // 3. TELA DE SUCESSO
+  if (telaAtual === 'sucesso') {
+    return (
+      <View style={styles.containerSucesso}>
+        <Text style={styles.iconeGrande}>✓</Text>
+        <Text style={styles.tituloResultado}>PEÇA APROVADA!</Text>
+        <Text style={styles.subResultado}>Registrado no Supabase e enviado ao Posto 3.</Text>
+        
+        <TouchableOpacity style={styles.botaoReiniciar} onPress={reiniciar}>
+          <Text style={styles.textoBotaoReiniciar}>Bipar Próxima Peça</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  // 4. TELA DE RECUSA
   return (
-    <View style={styles.containerSucesso}>
-      <Text style={styles.iconeSucesso}>✓</Text>
-      <Text style={styles.tituloSucesso}>PEÇA APROVADA!</Text>
-      <Text style={styles.subSucesso}>Entrada registrada no estoque do Posto 3.</Text>
+    <View style={styles.containerRecusado}>
+      <Text style={styles.iconeGrande}>⛔</Text>
+      <Text style={styles.tituloResultado}>PEÇA RECUSADA!</Text>
+      <Text style={styles.subResultado}>Registrado no Supabase. Enviado para retrabalho.</Text>
       
-      <TouchableOpacity style={styles.botaoSucesso} onPress={reiniciar}>
-        <Text style={styles.textoBotaoSucesso}>Bipar Próxima Peça</Text>
+      <TouchableOpacity style={[styles.botaoReiniciar, { backgroundColor: '#fff' }]} onPress={reiniciar}>
+        <Text style={[styles.textoBotaoReiniciar, { color: '#c53030' }]}>Bipar Próxima Peça</Text>
       </TouchableOpacity>
     </View>
   );
@@ -139,26 +330,44 @@ export default function HomeScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#f4f6f8' },
-  scrollContent: { padding: 20 },
+  scrollContent: { padding: 16 },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
   overlayScanner: { position: 'absolute', bottom: 50, left: 20, right: 20, backgroundColor: 'rgba(0,0,0,0.75)', padding: 15, borderRadius: 10, alignItems: 'center' },
   textoInstrucao: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
-  titulo: { fontSize: 24, fontWeight: 'bold', color: '#1a202c', marginBottom: 5 },
-  tagLida: { fontSize: 14, color: '#4a5568', marginBottom: 20 },
-  boxChecklist: { backgroundColor: '#fff', padding: 15, borderRadius: 12, marginBottom: 20, elevation: 2 },
-  subtitulo: { fontSize: 16, fontWeight: 'bold', color: '#2b6cb0', marginBottom: 15 },
-  itemCheck: { flexDirection: 'row', alignItems: 'center', padding: 15, borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0', marginBottom: 10, backgroundColor: '#fff' },
-  itemCheckAtivo: { backgroundColor: '#ebf8ff', borderColor: '#3182ce' },
-  checkIcon: { fontSize: 22, marginRight: 12, color: '#3182ce' },
-  checkLabel: { fontSize: 16, color: '#2d3748', flex: 1 },
-  botaoPrincipal: { backgroundColor: '#3182ce', padding: 18, borderRadius: 10, alignItems: 'center', marginTop: 10 },
+  titulo: { fontSize: 24, fontWeight: 'bold', color: '#1a202c', marginBottom: 2 },
+  tagLida: { fontSize: 14, color: '#4a5568', marginBottom: 15 },
+  boxImagemReferencia: { height: 110, backgroundColor: '#edf2f7', borderRadius: 10, borderWidth: 2, borderColor: '#cbd5e0', borderStyle: 'dashed', justifyContent: 'center', alignItems: 'center', marginBottom: 15 },
+  textoPlaceholderFoto: { fontSize: 14, fontWeight: 'bold', color: '#4a5568' },
+  subtextoPlaceholder: { fontSize: 12, color: '#718096', marginTop: 4 },
+  boxChecklist: { backgroundColor: '#fff', padding: 15, borderRadius: 12, marginBottom: 15, elevation: 2 },
+  boxDesabilitado: { opacity: 0.45, backgroundColor: '#f7fafc' },
+  avisoBloqueio: { fontSize: 13, color: '#c53030', fontWeight: 'bold', marginBottom: 12, backgroundColor: '#fff5f5', padding: 8, borderRadius: 6 },
+  subtitulo: { fontSize: 16, fontWeight: 'bold', color: '#2b6cb0', marginBottom: 12 },
+  subtituloDestaque: { fontSize: 16, fontWeight: 'bold', color: '#2b6cb0', marginBottom: 4 },
+  itemPergunta: { fontSize: 14, color: '#4a5568', marginBottom: 10 },
+  botoesRow: { flexDirection: 'row', gap: 10 },
+  btnEscolha: { flex: 1, paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: '#cbd5e0', alignItems: 'center', backgroundColor: '#f7fafc' },
+  btnCerto: { borderColor: '#c6f6d5' },
+  btnErrado: { borderColor: '#fed7d7' },
+  btnCertoAtivo: { backgroundColor: '#38a169', borderColor: '#2f855a' },
+  btnErradoAtivo: { backgroundColor: '#e53e3e', borderColor: '#c53030' },
+  textoBtnEscolha: { fontSize: 14, fontWeight: 'bold', color: '#2d3748' },
+  itemRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#edf2f7' },
+  itemLabel: { fontSize: 15, color: '#2d3748', flex: 1 },
+  botoesRowSmall: { flexDirection: 'row', gap: 8 },
+  btnOpcaoSmall: { width: 44, height: 44, borderRadius: 8, borderWidth: 1, borderColor: '#cbd5e0', justifyContent: 'center', alignItems: 'center', backgroundColor: '#edf2f7' },
+  textoBtnSmall: { fontSize: 18, fontWeight: 'bold', color: '#2d3748' },
+  botaoPrincipal: { padding: 16, borderRadius: 10, alignItems: 'center', marginTop: 10, marginBottom: 30 },
+  botaoAprovar: { backgroundColor: '#38a169' },
+  botaoRecusar: { backgroundColor: '#e53e3e' },
   botaoDesabilitado: { backgroundColor: '#a0aec0' },
-  textoBotao: { color: '#fff', fontSize: 18, fontWeight: 'bold' },
+  textoBotao: { color: '#fff', fontSize: 17, fontWeight: 'bold' },
   textoInfo: { fontSize: 16, textAlign: 'center', marginBottom: 20 },
   containerSucesso: { flex: 1, backgroundColor: '#276749', justifyContent: 'center', alignItems: 'center', padding: 20 },
-  iconeSucesso: { fontSize: 80, color: '#fff', fontWeight: 'bold' },
-  tituloSucesso: { fontSize: 28, fontWeight: 'bold', color: '#fff', marginTop: 10 },
-  subSucesso: { fontSize: 16, color: '#c6f6d5', marginTop: 8, marginBottom: 40, textAlign: 'center' },
-  botaoSucesso: { backgroundColor: '#fff', paddingHorizontal: 30, paddingVertical: 15, borderRadius: 10 },
-  textoBotaoSucesso: { color: '#276749', fontSize: 18, fontWeight: 'bold' },
+  containerRecusado: { flex: 1, backgroundColor: '#9b2c2c', justifyContent: 'center', alignItems: 'center', padding: 20 },
+  iconeGrande: { fontSize: 80, color: '#fff', fontWeight: 'bold' },
+  tituloResultado: { fontSize: 28, fontWeight: 'bold', color: '#fff', marginTop: 10 },
+  subResultado: { fontSize: 16, color: '#fff', marginTop: 8, marginBottom: 40, textAlign: 'center', opacity: 0.9 },
+  botaoReiniciar: { backgroundColor: '#fff', paddingHorizontal: 30, paddingVertical: 15, borderRadius: 10 },
+  textoBotaoReiniciar: { color: '#276749', fontSize: 18, fontWeight: 'bold' },
 });
