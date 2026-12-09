@@ -2,19 +2,19 @@ import { BarcodeScanningResult, CameraView, useCameraPermissions } from 'expo-ca
 import { useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { supabase } from '../../lib/supabase'; // Ajuste o caminho se necessário
+import { enviarEventoMQTT } from '../../lib/mqtt';
+import { supabase } from '../../lib/supabase';
 
 type StatusItem = 'certo' | 'errado' | null;
 
 interface ChecklistState {
   pecaCorreta: StatusItem;
-  item1: StatusItem; // Colarinho e Barbatana
-  item2: StatusItem; // Vista e Caseados
-  item3: StatusItem; // Punhos e Carcelas
-  item4: StatusItem; // Etiqueta Física
+  item1: StatusItem;
+  item2: StatusItem;
+  item3: StatusItem;
+  item4: StatusItem;
 }
 
-// Mapeamento com o nome legível de cada item para salvar no banco
 const NOMES_ITENS: Record<keyof Omit<ChecklistState, 'pecaCorreta'>, string> = {
   item1: 'Colarinho e Barbatana',
   item2: 'Vista e Caseados',
@@ -27,6 +27,9 @@ export default function HomeScreen() {
   const [scannedData, setScannedData] = useState<string | null>(null);
   const [telaAtual, setTelaAtual] = useState<'scanner' | 'checklist' | 'sucesso' | 'recusado'>('scanner');
   const [enviando, setEnviando] = useState(false);
+
+  // Guarda o timestamp do momento exato em que a tag foi lida
+  const [timestampLeitura, setTimestampLeitura] = useState<string | null>(null);
 
   const [checks, setChecks] = useState<ChecklistState>({
     pecaCorreta: null,
@@ -51,8 +54,21 @@ export default function HomeScreen() {
     );
   }
 
+  // -------------------------------------------------------------
+  // MOMENTO 1: LER O CÓDIGO (BIPAR A TAG)
+  // -------------------------------------------------------------
   const aoBipar = ({ data }: BarcodeScanningResult) => {
+    const agoraIso = new Date().toISOString();
     setScannedData(data);
+    setTimestampLeitura(agoraIso);
+
+    // Envia evento imediato de LEITURA para o ESP32 via MQTT
+    enviarEventoMQTT({
+      evento: 'LEITURA',
+      tag: data,
+      timestamp_leitura: agoraIso,
+    });
+
     setTelaAtual('checklist');
   };
 
@@ -80,16 +96,17 @@ export default function HomeScreen() {
   const temAlgumErro = pecaEhIncorreta || Object.values(checks).some(val => val === 'errado');
   const prontoParaProcessar = pecaEhIncorreta || (pecaEhCorreta && itensSecundariosAvaliados);
 
-  // MONTA O ARRAY DINÂMICO DE MOTIVOS DE REPROVAÇÃO E ENVIA AO SUPABASE
+  // -------------------------------------------------------------
+  // MOMENTO 2: DECISÃO FINAL (APROVAR OU RECUSAR)
+  // -------------------------------------------------------------
   const processarDecisao = async () => {
     setEnviando(true);
+    const agoraDecisaoIso = new Date().toISOString();
 
     const motivosReprovacao: string[] = [];
-
     if (pecaEhIncorreta) {
       motivosReprovacao.push('Modelo Incompatível com a Ficha Bipada');
     } else {
-      // Identifica dinamicamente quais itens visuais foram marcados com 'errado'
       (Object.keys(NOMES_ITENS) as Array<keyof typeof NOMES_ITENS>).forEach(chave => {
         if (checks[chave] === 'errado') {
           motivosReprovacao.push(NOMES_ITENS[chave]);
@@ -99,6 +116,7 @@ export default function HomeScreen() {
 
     const statusFinal = temAlgumErro ? 'REPROVADO' : 'APROVADO';
 
+    // 1. Grava no Supabase com OS DOIS TIMESTAMPS
     try {
       const { error } = await supabase
         .from('inspecoes')
@@ -106,29 +124,42 @@ export default function HomeScreen() {
           {
             tag_codigo: scannedData || 'SEM_TAG',
             status: statusFinal,
-            motivos_reprovacao: motivosReprovacao, // Salva o array JSON ex: ["Colarinho e Barbatana"]
+            motivos_reprovacao: motivosReprovacao,
+            timestamp_leitura: timestampLeitura,
+            timestamp_decisao: agoraDecisaoIso,
           },
         ]);
 
       if (error) {
-        console.error('Erro no Supabase:', error.message);
+        console.error('Erro ao gravar no Supabase:', error.message);
       } else {
-        console.log('Enviado com sucesso! Motivos:', motivosReprovacao);
+        console.log('Inspeção registrada no Supabase com os dois timestamps!');
       }
     } catch (err) {
-      console.error('Erro de conexão:', err);
-    } finally {
-      setEnviando(false);
-      if (temAlgumErro) {
-        setTelaAtual('recusado');
-      } else {
-        setTelaAtual('sucesso');
-      }
+      console.error('Erro de conexão Supabase:', err);
+    }
+
+    // 2. Dispara evento de DECISAO para o ESP32 via HiveMQ
+    enviarEventoMQTT({
+      evento: 'DECISAO',
+      tag: scannedData || 'SEM_TAG',
+      status: statusFinal,
+      motivos_reprovacao: motivosReprovacao,
+      timestamp_leitura: timestampLeitura,
+      timestamp_decisao: agoraDecisaoIso,
+    });
+
+    setEnviando(false);
+    if (temAlgumErro) {
+      setTelaAtual('recusado');
+    } else {
+      setTelaAtual('sucesso');
     }
   };
 
   const reiniciar = () => {
     setScannedData(null);
+    setTimestampLeitura(null);
     setChecks({
       pecaCorreta: null,
       item1: null,
@@ -139,7 +170,7 @@ export default function HomeScreen() {
     setTelaAtual('scanner');
   };
 
-  // 1. TELA DO SCANNER
+  // 1. TELA DO SCANNER DE CÂMERA
   if (telaAtual === 'scanner') {
     return (
       <View style={{ flex: 1 }}>
@@ -154,7 +185,7 @@ export default function HomeScreen() {
     );
   }
 
-  // 2. TELA DO CHECKLIST
+  // 2. TELA DO CHECKLIST POKA-YOKE
   if (telaAtual === 'checklist') {
     return (
       <SafeAreaView style={styles.container}>
@@ -305,7 +336,7 @@ export default function HomeScreen() {
       <View style={styles.containerSucesso}>
         <Text style={styles.iconeGrande}>✓</Text>
         <Text style={styles.tituloResultado}>PEÇA APROVADA!</Text>
-        <Text style={styles.subResultado}>Registrado no Supabase e enviado ao Posto 3.</Text>
+        <Text style={styles.subResultado}>Registrado no Supabase e enviado ao HiveMQ.</Text>
         
         <TouchableOpacity style={styles.botaoReiniciar} onPress={reiniciar}>
           <Text style={styles.textoBotaoReiniciar}>Bipar Próxima Peça</Text>
@@ -319,7 +350,7 @@ export default function HomeScreen() {
     <View style={styles.containerRecusado}>
       <Text style={styles.iconeGrande}>⛔</Text>
       <Text style={styles.tituloResultado}>PEÇA RECUSADA!</Text>
-      <Text style={styles.subResultado}>Registrado no Supabase. Enviado para retrabalho.</Text>
+      <Text style={styles.subResultado}>Registrado no Supabase. Peça para retrabalho.</Text>
       
       <TouchableOpacity style={[styles.botaoReiniciar, { backgroundColor: '#fff' }]} onPress={reiniciar}>
         <Text style={[styles.textoBotaoReiniciar, { color: '#c53030' }]}>Bipar Próxima Peça</Text>
